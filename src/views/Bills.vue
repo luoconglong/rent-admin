@@ -59,13 +59,14 @@
           <span>{{ group.open ? '▼' : '▶' }}</span>
         </div>
         <table class="tbl" v-show="group.open && group.list.length">
-          <thead><tr><th>租客</th><th>房间</th><th>类型</th><th>月份</th><th>金额</th><th>到期</th><th>操作</th></tr></thead>
+          <thead><tr><th>租客</th><th>房间</th><th>类型</th><th>月份</th><th>周期</th><th>金额</th><th>到期</th><th>操作</th></tr></thead>
           <tbody>
             <tr v-for="b in group.list" :key="b.id">
               <td>{{ b.tenantName }}</td>
               <td>{{ b.roomNo }}</td>
               <td>{{ b.category }}</td>
               <td>{{ b.bill_month }}</td>
+              <td>{{ b.date_range || b.dateRange || '-' }}</td>
               <td>¥{{ b.amount }}</td>
               <td>{{ urgencyText(b) }}</td>
               <td>
@@ -85,8 +86,8 @@
     <!-- ===================== 已收账单区 ===================== -->
     <div v-if="tab === 'paid'">
       <div class="stat-grid" style="margin-bottom:16px;">
-        <div class="stat-card"><div class="stat-num">¥{{ monthTotal }}</div><div class="stat-label">本月收入</div></div>
-        <div class="stat-card"><div class="stat-num">¥{{ yearTotal }}</div><div class="stat-label">本年收入</div></div>
+        <div class="stat-card"><div class="stat-num">¥{{ monthTotal }}</div><div class="stat-label">{{ activeCategory === '全部' ? '本月收入' : activeCategory + '收入' }}</div></div>
+        <div class="stat-card"><div class="stat-num">¥{{ yearTotal }}</div><div class="stat-label">{{ activeCategory === '全部' ? '本年收入' : activeCategory + '收入' }}</div></div>
       </div>
 
       <div class="filter-tabs">
@@ -105,7 +106,8 @@
             <td>{{ b.houseAddress }} {{ b.roomNo }}</td>
             <td>{{ b.category }}</td>
             <td>¥{{ b.amount }}</td>
-            <td>{{ formatTime(b.paidTime) }}</td>
+            <!-- 【修复】：如果没时间就显示“未知时间”，绝不自动用当天日期冒充 -->
+            <td>{{ b.paidTime ? formatTime(b.paidTime) : '未知时间' }}</td>
             <td>{{ b.billMonth }}</td>
             <td><button class="btn-sm danger" @click="delBill(b.id)">删</button></td>
           </tr>
@@ -252,18 +254,21 @@ const paidBills = computed(() => {
     const room = roomMap[String(b.room_id)]
     const house = room ? houseMap[String(room.house_id)] : null
     const tenant = tenantMap[String(b.tenant_id)]
-    const paidTime = b.paid_time ? new Date(b.paid_time) : new Date()
-
+    
+    // 【核心修复】：去掉 new Date() 的兜底，如果没付款时间就是空
+    const paidTimeStr = b.paid_time || b.paidTime || ''
+    
     list.push({
       id: b.id, billMonth: b.bill_month || '',
       houseAddress: house ? (house.address || '') : (b.house_address || ''),
       roomNo: room ? room.room_no : (b.room_no || ''),
       tenantName: tenant ? tenant.name : (b.tenant_name || ''),
       amount: paidAmount.toFixed(2),
-      paidTime: b.paid_time || '',
+      paidTime: paidTimeStr, // 直接存字符串
       category: b.category || '其他',
-      paidYear: paidTime.getFullYear(),
-      paidMonth: paidTime.getMonth() + 1
+      // 这里为了算月份，如果没时间就按 0 算，不会影响本月汇总
+      paidYear: paidTimeStr ? new Date(paidTimeStr).getFullYear() : 0,
+      paidMonth: paidTimeStr ? new Date(paidTimeStr).getMonth() + 1 : 0
     })
   }
 
@@ -283,11 +288,21 @@ const paidBills = computed(() => {
     }
   }
 
-  list.sort((a, b) => new Date(b.paidTime) - new Date(a.paidTime))
+  // 排序时，没有时间的排到最后
+  list.sort((a, b) => {
+    if (!a.paidTime) return 1;
+    if (!b.paidTime) return -1;
+    return new Date(b.paidTime) - new Date(a.paidTime)
+  })
 
   let mTotal = 0, yTotal = 0
   list.forEach(b => {
     const amt = parseFloat(b.amount) || 0
+    
+    if (activeCategory.value !== '全部' && b.category !== activeCategory.value) {
+      return; 
+    }
+
     if (b.paidYear === currentYear) {
       yTotal += amt
       if (b.paidMonth === currentMonth) mTotal += amt
@@ -320,16 +335,88 @@ watch(paidBills, () => filterPaid(), { immediate: true })
 // ================= 数据操作 =================
 async function generate() {
   const month = new Date().toISOString().slice(0, 7)
-  const active = tenants.value.filter(t => t.status === 'renting')
-  if (!active.length) return alert('没有在住租客')
-  const data = active.map(t => ({
-    tenant_id: String(t.id), room_id: String(t.room_id), category: '房租',
-    total_amount: t.rent_amount, status: 'pending', bill_month: month,
-    tenant_name: t.name, room_no: ''
-  }))
-  await supabase.from('bills').insert(data)
-  alert(`已生成 ${data.length} 条账单`)
-  loadAll()
+  const activeTenants = tenants.value.filter(t => t.status === 'renting')
+  
+  if (!activeTenants.length) {
+    return alert('没有在租租客，无法生成');
+  }
+
+  let generatedCount = 0;
+  const billsToInsert = [];
+  const today = new Date(); today.setHours(0,0,0,0);
+
+  for (const t of activeTenants) {
+    const cycle = t.payment_cycle || t.paymentCycle || 'monthly';
+    const intervalMonths = cycle === 'quarterly' ? 3 : (cycle === 'yearly' ? 12 : 1);
+    const rentAmount = Number(t.rent_amount || t.rentAmount) || 0;
+    const totalAmount = rentAmount * intervalMonths;
+
+    const hasBillThisMonth = bills.value.some(b => {
+      const bM = b.bill_month || b.billMonth || '';
+      return String(b.tenant_id || b.tenantId) === String(t.id) && b.category === '房租' && bM === month;
+    });
+    if (hasBillThisMonth) continue; 
+
+    let coveredByHistory = false;
+    const thisMonthDate = new Date(today.getFullYear(), today.getMonth(), 1);
+    
+    for (const b of bills.value) {
+      if (String(b.tenant_id || b.tenantId) === String(t.id) && b.category === '房租') {
+        const bM = b.bill_month || b.billMonth;
+        if (bM) {
+          const parts = bM.split('-');
+          const bDate = new Date(parseInt(parts[0]), parseInt(parts[1]) - 1, 1);
+          const endCoverDate = new Date(bDate);
+          endCoverDate.setMonth(endCoverDate.getMonth() + intervalMonths - 1);
+          
+          if (thisMonthDate >= bDate && thisMonthDate <= endCoverDate) {
+            coveredByHistory = true;
+            break;
+          }
+        }
+      }
+    }
+    if (coveredByHistory) continue;
+
+    const payDay = t.payment_day || t.paymentDay || 1;
+    const startDateObj = new Date(today.getFullYear(), today.getMonth(), payDay);
+    const endDateObj = new Date(today.getFullYear(), today.getMonth() + intervalMonths, payDay - 1);
+    
+    const startStr = String(startDateObj.getMonth() + 1).padStart(2, '0') + '-' + String(startDateObj.getDate()).padStart(2, '0');
+    const endStr = String(endDateObj.getMonth() + 1).padStart(2, '0') + '-' + String(endDateObj.getDate()).padStart(2, '0');
+    const calculatedDateRange = startStr + ' 至 ' + endStr;
+
+    const newId = 'bill_' + Date.now() + Math.floor(Math.random() * 100000) + '_' + t.id;
+    
+    billsToInsert.push({
+      id: newId,
+      tenant_id: String(t.id), 
+      room_id: String(t.room_id || t.roomId), 
+      category: '房租',
+      total_amount: totalAmount, 
+      paid_amount: 0,
+      status: 'pending', 
+      bill_month: month,
+      date_range: calculatedDateRange,
+      tenant_name: t.name, 
+      room_no: '',
+      direction: 'income'
+    });
+    generatedCount++;
+  }
+
+  if (generatedCount === 0) {
+    return alert('本月账单已全部生成过或已被历史账单覆盖，无需重复生成。');
+  }
+
+  const { error } = await supabase.from('bills').insert(billsToInsert);
+  if (error) {
+    console.error('生成失败', error);
+    alert('生成失败，请检查网络');
+  } else {
+    alert(`✅ 成功生成 ${generatedCount} 条本月账单（已自动过滤周期覆盖和重复账单）`);
+    loadAll()
+  }
 }
 
 async function doPay(id) {
@@ -353,7 +440,6 @@ const exportWithFilters = () => {
     return alert('请至少勾选一个月份！')
   }
 
-  // 映射表
   const roomMap = {}
   rooms.value.forEach(r => { roomMap[String(r.id)] = r })
   const houseMap = {}
@@ -369,13 +455,11 @@ const exportWithFilters = () => {
     
     if (!monthMatch || !categoryMatch) return false
 
-    // 【终极绝杀】：只要该账单的租客状态是 moved（退房），不管他付没付钱，统统不准导出！
     const tenant = tenantMap[String(b.tenant_id)]
     if (tenant && (tenant.status === 'moved' || tenant.status === 'checked_out')) {
       return false
     }
 
-    // 拦截退租结算和押金抵扣
     if (b.category === '退租结算' || b.category === '押金抵扣-房租') {
        return false
     }
@@ -387,7 +471,6 @@ const exportWithFilters = () => {
     return alert('选中的条件没有匹配到任何账单数据')
   }
 
-  // 排序：先按月，再按楼栋，最后按房号
   data.sort((a, b) => {
     const monthA = a.bill_month || a.billMonth || ''
     const monthB = b.bill_month || b.billMonth || ''
@@ -405,7 +488,6 @@ const exportWithFilters = () => {
     return (noA || '').localeCompare(noB || '')
   })
 
-  // 生成 CSV
   let csvContent = "\uFEFF"
   csvContent += "账单月份,楼栋/地址,房间号,租客姓名,费用类别,账单金额,已付金额,待收金额,状态,收租日,账单周期,到期日\n"
 
@@ -427,12 +509,9 @@ const exportWithFilters = () => {
     const tenant = tenantMap[String(b.tenant_id)]
     let payDay = tenant?.payment_day || b.pay_day || b.payment_day || 1
 
-    // 【终极修复】：直接读取数据库里存好的 date_range！
-    // 如果数据库里存了 12-25 至 03-24，这里出来的就是 12-25 至 03-24
     let finalRangeStr = b.date_range || b.dateRange || ''
     
     if (!finalRangeStr && month) {
-       // 如果数据库实在没存（NULL），才走兜底逻辑算一个单月周期
        const parts = month.split('-')
        if (parts.length >= 2) {
           let y = parseInt(parts[0])
@@ -469,8 +548,10 @@ const exportWithFilters = () => {
 }
 
 function formatTime(t) {
-  if (!t) return '-'
-  return new Date(t).toLocaleString('zh-CN')
+  if (!t) return '未知时间'
+  const d = new Date(t)
+  if (isNaN(d.getTime())) return '未知时间'
+  return d.toLocaleString('zh-CN')
 }
 </script>
 
@@ -478,7 +559,6 @@ function formatTime(t) {
 .page-head { display: flex; justify-content: space-between; align-items: center; }
 .head-btns { display: flex; align-items: center; }
 
-/* 导出面板样式 */
 .export-panel { margin-bottom: 16px; padding: 16px; }
 .panel-section { margin-bottom: 12px; }
 .panel-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }

@@ -11,6 +11,13 @@
       <div class="stat-card"><div class="stat-num" :class="balance >= 0 ? 'green' : 'red'">¥{{ balance }}</div><div class="stat-label">结余</div></div>
     </div>
 
+    <!-- 筛选栏 -->
+    <div class="filter-bar" style="margin-bottom: 16px; display: flex; gap: 12px;">
+      <button class="btn" :class="filterType === 'all' ? 'primary' : ''" @click="filterType = 'all'">全部</button>
+      <button class="btn" :class="filterType === 'income' ? 'primary' : ''" @click="filterType = 'income'">只看收入</button>
+      <button class="btn" :class="filterType === 'expense' ? 'primary' : ''" @click="filterType = 'expense'">只看支出</button>
+    </div>
+
     <div v-if="!filtered.length" class="empty">暂无记录</div>
     <div v-for="e in filtered" :key="e.id" class="expend-card">
       <div class="card-top">
@@ -27,6 +34,7 @@
       </div>
     </div>
 
+    <!-- 记一笔弹窗 -->
     <div class="mask" v-if="showForm" @click.self="showForm = false">
       <div class="dialog">
         <h3>记一笔</h3>
@@ -44,34 +52,66 @@
 
 <script setup>
 import { ref, reactive, computed } from 'vue'
-import { bills, loadAll } from '../stores/data.js'
+import { expends, bills, loadAll } from '../stores/data.js'
 import { supabase } from '../supabase.js'
 
 const showForm = ref(false)
+const filterType = ref('all') // all, income, expense
 const form = reactive({ direction: 'expense', category: '', amount: 0, roomNo: '', tenantName: '', note: '' })
 
-const allRecords = computed(() => bills.value
-  .filter(b => b.direction === 'income' || b.direction === 'expense')
-  .map(b => ({
-    id: b.id,
-    category: b.category || '其他',
-    amount: b.total_amount || 0,
-    isIncome: b.direction === 'income',
-    time: b.paid_time || b.created_at || '',
-    roomNo: b.room_no || '',
-    tenantName: b.tenant_name || '',
-    note: ''
-  }))
-)
+// 【核心修复】：这里只读取 expends 表（手动记的流水）+ bills 里已付款的支出
+const allRecords = computed(() => {
+  let list = []
+
+  // 1. 读 expends 表
+  expends.value.forEach(e => {
+    list.push({
+      id: e.id,
+      category: e.type || '其他',
+      amount: e.amount || 0,
+      isIncome: e.isincome || e.isIncome,
+      time: e.time || e.created_at || '',
+      roomNo: e.roominfo || '',
+      tenantName: e.tenantname || '',
+      note: ''
+    })
+  })
+
+  // 2. 读 bills 表里已经付完款的纯支出（比如你付了物业费、水电费）
+  bills.value.forEach(b => {
+    if (b.direction === 'expense' && b.status === 'paid') {
+      list.push({
+        id: b.id,
+        category: b.category || '其他支出',
+        amount: b.paid_amount || b.total_amount || 0,
+        isIncome: false,
+        time: b.paid_time || b.created_at || '',
+        roomNo: b.room_no || '',
+        tenantName: b.tenant_name || '',
+        note: '系统自动扣费'
+      })
+    }
+  })
+
+  return list
+})
 
 const totalIncome = computed(() => allRecords.value.filter(e => e.isIncome).reduce((s, e) => s + Number(e.amount), 0).toFixed(2))
 const totalExpense = computed(() => allRecords.value.filter(e => !e.isIncome).reduce((s, e) => s + Number(e.amount), 0).toFixed(2))
 const balance = computed(() => (Number(totalIncome.value) - Number(totalExpense.value)).toFixed(2))
-const filtered = computed(() => [...allRecords.value].sort((a, b) => new Date(b.time) - new Date(a.time)))
+
+const filtered = computed(() => {
+  let list = allRecords.value
+  if (filterType.value === 'income') list = list.filter(e => e.isIncome)
+  else if (filterType.value === 'expense') list = list.filter(e => !e.isIncome)
+  
+  return list.sort((a, b) => new Date(b.time) - new Date(a.time))
+})
 
 function formatDate(t) {
   if (!t) return '-'
   const d = new Date(t)
+  if (isNaN(d.getTime())) return '-'
   const year = d.getFullYear()
   const month = String(d.getMonth() + 1).padStart(2, '0')
   const day = String(d.getDate()).padStart(2, '0')
@@ -81,17 +121,18 @@ function formatDate(t) {
 async function save() {
   if (!form.category || !form.amount) return alert('请填写类别和金额')
   const now = new Date().toISOString()
-  await supabase.from('bills').insert({
-    category: form.category,
-    total_amount: form.amount,
-    paid_amount: form.amount,
-    status: 'paid',
-    direction: form.direction,
-    bill_month: now.slice(0, 7),
-    paid_time: now,
-    room_no: form.roomNo,
-    tenant_name: form.tenantName
+  
+  // 【核心修复】：记一笔只写入 expends 表，坚决不往 bills 表里塞
+  await supabase.from('expends').insert({
+    id: 'exp_' + Date.now(),
+    type: form.category,
+    amount: form.amount,
+    isincome: form.direction === 'income',
+    time: now,
+    roominfo: form.roomNo,
+    tenantname: form.tenantName
   })
+  
   showForm.value = false
   Object.assign(form, { direction: 'expense', category: '', amount: 0, roomNo: '', tenantName: '', note: '' })
   loadAll()
