@@ -7,11 +7,10 @@
 
     <div class="stat-grid">
       <div class="stat-card"><div class="stat-num">¥{{ totalIncome }}</div><div class="stat-label">总收入</div></div>
-      <div class="stat-card"><div class="stat-num">¥{{ totalExpense }}</div><div class="stat-label">总支出</div></div>
-      <div class="stat-card"><div class="stat-num" :class="balance >= 0 ? 'green' : 'red'">¥{{ balance }}</div><div class="stat-label">结余</div></div>
+      <div class="stat-card"><div class="stat-num">¥{{ monthExpense }}</div><div class="stat-label">本月支出（分摊后）</div></div>
+      <div class="stat-card"><div class="stat-num">¥{{ yearExpense }}</div><div class="stat-label">本年支出（分摊后）</div></div>
     </div>
 
-    <!-- 筛选栏 -->
     <div class="filter-bar" style="margin-bottom: 16px; display: flex; gap: 12px;">
       <button class="btn" :class="filterType === 'all' ? 'primary' : ''" @click="filterType = 'all'">全部</button>
       <button class="btn" :class="filterType === 'income' ? 'primary' : ''" @click="filterType = 'income'">只看收入</button>
@@ -26,6 +25,7 @@
           <div class="card-type">{{ e.category || '-' }}</div>
           <div class="card-meta">{{ e.roomNo || '-' }} · {{ e.tenantName || '-' }}</div>
           <div class="card-note" v-if="e.note">{{ e.note }}</div>
+          <div class="card-note" v-if="e.amortizeMonths > 1">📅 月分摊 ¥{{ e.amortizeMonthly }} × {{ e.amortizeMonths }}个月</div>
         </div>
         <div class="card-right">
           <div :class="['card-amount', e.isIncome ? 'green' : 'red']">{{ e.isIncome ? '+' : '-' }}¥{{ Number(e.amount).toFixed(2) }}</div>
@@ -34,7 +34,6 @@
       </div>
     </div>
 
-    <!-- 记一笔弹窗 -->
     <div class="mask" v-if="showForm" @click.self="showForm = false">
       <div class="dialog">
         <h3>记一笔</h3>
@@ -52,18 +51,16 @@
 
 <script setup>
 import { ref, reactive, computed } from 'vue'
-import { expends, bills, loadAll } from '../stores/data.js'
+import { expends, bills, owners, propertySettings, loadAll } from '../stores/data.js'
 import { supabase } from '../supabase.js'
 
 const showForm = ref(false)
-const filterType = ref('all') // all, income, expense
+const filterType = ref('all')
 const form = reactive({ direction: 'expense', category: '', amount: 0, roomNo: '', tenantName: '', note: '' })
 
-// 【核心修复】：这里只读取 expends 表（手动记的流水）+ bills 里已付款的支出
 const allRecords = computed(() => {
   let list = []
 
-  // 1. 读 expends 表
   expends.value.forEach(e => {
     list.push({
       id: e.id,
@@ -73,38 +70,98 @@ const allRecords = computed(() => {
       time: e.time || e.created_at || '',
       roomNo: e.roominfo || '',
       tenantName: e.tenantname || '',
-      note: ''
+      note: '',
+      amortizeMonths: Number(e.amortize_months || e.amortizeMonths) || 1,
+      amortizeMonthly: Number(e.amortize_monthly || e.amortizeMonthly) || Number(e.amount) || 0,
+      amortizeStart: e.amortize_start || e.amortizeStart || String(e.time || e.created_at || '').substring(0, 7)
     })
   })
 
-  // 2. 读 bills 表里已经付完款的纯支出（比如你付了物业费、水电费）
   bills.value.forEach(b => {
-    if (b.direction === 'expense' && b.status === 'paid') {
-      list.push({
-        id: b.id,
-        category: b.category || '其他支出',
-        amount: b.paid_amount || b.total_amount || 0,
-        isIncome: false,
-        time: b.paid_time || b.created_at || '',
-        roomNo: b.room_no || '',
-        tenantName: b.tenant_name || '',
-        note: '系统自动扣费'
-      })
+    if (b.direction !== 'expense' || b.status !== 'paid') return
+    const amt = Number(b.paid_amount || b.total_amount || 0)
+    let cycle = b.rent_cycle || b.rentCycle || ''
+    let monthlyRent = Number(b.monthly_rent || b.monthlyRent) || 0
+
+    // 兜底：从 owners / propertySettings 反推周期和月租
+    if (!cycle || monthlyRent <= 0) {
+      if (b.category === '业主房租' && b.owner_id) {
+        const ow = owners.value.find(o => String(o.id) === String(b.owner_id))
+        if (ow) {
+          cycle = cycle || ow.rentcycle || ow.rent_cycle || 'monthly'
+          monthlyRent = monthlyRent || Number(ow.monthlyrent || ow.monthly_rent) || 0
+        }
+      } else if (b.category === '物业费' && (b.room_no || b.roomNo)) {
+        const ps = propertySettings.value.find(p => String(p.target_name) === String(b.room_no || b.roomNo))
+        if (ps) {
+          cycle = cycle || ps.cycle || 'monthly'
+          monthlyRent = monthlyRent || Number(ps.amount) || 0
+        }
+      }
     }
+
+    const months = cycle === 'quarterly' ? 3 : (cycle === 'yearly' ? 12 : 1)
+    const monthly = monthlyRent > 0 ? monthlyRent : (amt / months)
+    const start = String(b.bill_month || b.billMonth || b.paid_time || b.paidTime || '').substring(0, 7)
+    list.push({
+      id: b.id,
+      category: b.category || '其他支出',
+      amount: amt,
+      isIncome: false,
+      time: b.paid_time || b.paidTime || b.created_at || '',
+      roomNo: b.room_no || b.roomNo || '',
+      tenantName: b.tenant_name || b.tenantName || '',
+      note: '系统自动扣费',
+      amortizeMonths: months,
+      amortizeMonthly: monthly,
+      amortizeStart: start
+    })
   })
 
   return list
 })
 
 const totalIncome = computed(() => allRecords.value.filter(e => e.isIncome).reduce((s, e) => s + Number(e.amount), 0).toFixed(2))
-const totalExpense = computed(() => allRecords.value.filter(e => !e.isIncome).reduce((s, e) => s + Number(e.amount), 0).toFixed(2))
+
+function sumAmortized(year, month) {
+  let total = 0
+  for (const e of allRecords.value) {
+    if (e.isIncome) continue
+    const amt = Number(e.amount) || 0
+    if (amt === 0) continue
+    const months = Number(e.amortizeMonths) || 1
+    const monthly = Number(e.amortizeMonthly) || amt
+    const startYm = e.amortizeStart || String(e.time || '').substring(0, 7)
+    if (months <= 1 || !startYm || startYm.length < 7) {
+      const t = String(e.time || '')
+      const ey = parseInt(t.substring(0, 4)) || 0
+      const em = parseInt(t.substring(5, 7)) || 0
+      if (ey === year && (!month || em === month)) total += amt
+    } else {
+      const sp = startYm.split('-')
+      const sy = parseInt(sp[0]), sm = parseInt(sp[1])
+      for (let k = 0; k < months; k++) {
+        const d = new Date(sy, sm - 1 + k, 1)
+        if (d.getFullYear() === year && (!month || d.getMonth() + 1 === month)) total += monthly
+      }
+    }
+  }
+  return total
+}
+
+const now = new Date()
+const curYear = now.getFullYear()
+const curMonth = now.getMonth() + 1
+
+const monthExpense = computed(() => sumAmortized(curYear, curMonth).toFixed(2))
+const yearExpense = computed(() => sumAmortized(curYear, null).toFixed(2))
+const totalExpense = computed(() => sumAmortized(curYear, null).toFixed(2))
 const balance = computed(() => (Number(totalIncome.value) - Number(totalExpense.value)).toFixed(2))
 
 const filtered = computed(() => {
   let list = allRecords.value
   if (filterType.value === 'income') list = list.filter(e => e.isIncome)
   else if (filterType.value === 'expense') list = list.filter(e => !e.isIncome)
-  
   return list.sort((a, b) => new Date(b.time) - new Date(a.time))
 })
 
@@ -121,8 +178,6 @@ function formatDate(t) {
 async function save() {
   if (!form.category || !form.amount) return alert('请填写类别和金额')
   const now = new Date().toISOString()
-  
-  // 【核心修复】：记一笔只写入 expends 表，坚决不往 bills 表里塞
   await supabase.from('expends').insert({
     id: 'exp_' + Date.now(),
     type: form.category,
@@ -132,7 +187,6 @@ async function save() {
     roominfo: form.roomNo,
     tenantname: form.tenantName
   })
-  
   showForm.value = false
   Object.assign(form, { direction: 'expense', category: '', amount: 0, roomNo: '', tenantName: '', note: '' })
   loadAll()

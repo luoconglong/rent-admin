@@ -4,7 +4,7 @@
       <h2>🏢 业主管理</h2>
       <div class="head-btns">
         <span>提醒天数：</span>
-        <input v-model.number="remindDays" type="number" min="1" max="30" class="input" style="width:70px" />
+        <input v-model.number="remindDays" type="number" min="1" max="30" class="input" style="width:70px" @change="saveRemindDays" />
         <span>天</span>
         <button class="btn primary" @click="openAdd">+ 添加业主</button>
       </div>
@@ -61,7 +61,6 @@
 
     <div v-if="grouped.length === 0 && ungrouped.length === 0" class="empty">暂无业主</div>
 
-    <!-- 编辑/添加弹窗 -->
     <div class="mask" v-if="showDialog" @click.self="showDialog = false">
       <div class="dialog" style="width:420px;max-height:90vh;overflow-y:auto">
         <h3>{{ editingId ? '编辑业主' : '添加业主' }}</h3>
@@ -96,10 +95,10 @@
 
 <script setup>
 import { ref, computed, onMounted } from 'vue'
-import { houses, owners, loadAll } from '../stores/data.js'
+import { houses, owners, loadAll, globalRemindDays } from '../stores/data.js'
 import { supabase } from '../supabase.js'
 
-const remindDays = ref(3)
+const remindDays = ref(globalRemindDays.value || 3)
 const ungroupedExpanded = ref(false)
 const showDialog = ref(false)
 const editingId = ref(null)
@@ -226,6 +225,7 @@ function editOwner(o) {
 
 async function saveOwner() {
   if (!form.value.name.trim()) return alert('请输入业主姓名')
+  const userId = localStorage.getItem('userId') || 'fm780913'
   const data = {
     name: form.value.name.trim(),
     monthlyrent: form.value.monthlyRent,
@@ -233,7 +233,8 @@ async function saveOwner() {
     paymentday: form.value.paymentDay,
     startmonth: form.value.startMonth,
     house_id: form.value.houseId || null,
-    note: form.value.note
+    note: form.value.note,
+    user_id: userId
   }
   if (editingId.value) {
     await supabase.from('owners').update(data).eq('id', editingId.value)
@@ -248,6 +249,16 @@ async function delOwner(o) {
   if (!confirm(`确认删除业主 ${o.name}？`)) return
   await supabase.from('owners').delete().eq('id', o.id)
   loadAll()
+}
+
+// ★ 提醒天数保存到 settings（带 user_id）+ 本地
+async function saveRemindDays() {
+  const userId = localStorage.getItem('userId') || 'fm780913'
+  const days = parseInt(remindDays.value) || 3
+  remindDays.value = days
+  localStorage.setItem('globalRemindDays', String(days))
+  await supabase.from('settings').upsert({ key: 'globalRemindDays', value: String(days), user_id: userId }, { onConflict: 'key' })
+  globalRemindDays.value = days
 }
 
 onMounted(() => {

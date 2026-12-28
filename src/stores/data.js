@@ -27,41 +27,110 @@ function getUserId() {
   return localStorage.getItem('userId') || 'fm780913'
 }
 
+function safeDue(year, monthIndex, day) {
+  const lastDay = new Date(year, monthIndex + 1, 0).getDate()
+  const d = Math.min(Math.max(Number(day) || 1, 1), lastDay)
+  return new Date(year, monthIndex, d)
+}
+
 export function calcStats() {
   const today = new Date()
   today.setHours(0, 0, 0, 0)
   const todayTs = today.getTime()
 
+  // 租客在租映射
+  const activeTenantIds = {}
+  const tenantMap = {}
+  for (const t of tenants.value) {
+    tenantMap[t.id] = t
+    if (t.status === 'renting') activeTenantIds[t.id] = true
+  }
+
+  // 业主/物业费 set 映射
+  const ownerMap = {}
+  for (const ow of owners.value) ownerMap[String(ow.id)] = ow
+  const psMap = {}
+  for (const ps of propertySettings.value) psMap[String(ps.target_name || ps.targetName || '')] = ps
+
   let pendingCount = 0, pendingTotal = 0
   const nowUrgentBills = []
+  let pendingPayTotal = 0
 
   for (const b of bills.value) {
     const unpaid = (b.total_amount || 0) - (b.paid_amount || 0)
     if (unpaid <= 0) continue
+    if (b.status === 'canceled') continue
 
-    let isUrgent = false
+    const direction = b.direction || 'income'
+    const tid = b.tenant_id || b.tenantId || ''
+
+    // ===== 收入/待收：所有未付 income（含未来 30 天）=====
+    if (direction !== 'expense') {
+      // 退租租客跳过
+      const ti = tenantMap[tid]
+      if (ti && (ti.status === 'moved' || ti.status === 'checked_out')) continue
+      // 非房租无 tenantId 跳过
+      if (b.category === '房租' && (!tid || String(tid) === '0')) continue
+
+      // 到期日
+      let dueDiff = null
+      if (b.due_date) {
+        const dd = new Date(b.due_date); dd.setHours(0, 0, 0, 0)
+        dueDiff = Math.floor((dd - today) / 86400000)
+      } else if (b.bill_month) {
+        const parts = b.bill_month.split('-')
+        if (parts.length >= 2) {
+          let dueDay = 1
+          const t = tenantMap[tid]
+          if (t) dueDay = Number(t.payment_day) || 1
+          const dd2 = safeDue(parseInt(parts[0]), parseInt(parts[1]) - 1, dueDay)
+          dd2.setHours(0, 0, 0, 0)
+          dueDiff = Math.floor((dd2 - today) / 86400000)
+        }
+      }
+
+      // 待收：未来 30 天及逾期都算（dueDiff === null 也计入，保守）
+      if (dueDiff === null || dueDiff >= -30) {
+        pendingCount++
+        pendingTotal += unpaid
+        if (dueDiff !== null && dueDiff <= 0) nowUrgentBills.push(b)
+      }
+      continue
+    }
+
+    // ===== 支出/待付：direction === 'expense' =====
+    let eDiff = null
     if (b.due_date) {
       const dd = new Date(b.due_date); dd.setHours(0, 0, 0, 0)
-      if (Math.floor((dd - today) / 86400000) <= 0) isUrgent = true
+      eDiff = Math.floor((dd - today) / 86400000)
     } else if (b.bill_month) {
       const parts = b.bill_month.split('-')
       if (parts.length >= 2) {
-        let dueDay = 1
-        const t = tenants.value.find(t => String(t.id) === String(b.tenant_id) && t.status === 'renting')
-        if (t) dueDay = t.payment_day || 1
-        const dd2 = new Date(parseInt(parts[0]), parseInt(parts[1]) - 1, dueDay)
+        let pd = Number(b.payment_day) || 0
+        if (!pd && b.owner_id) {
+          const ow = ownerMap[String(b.owner_id)]
+          if (ow) pd = Number(ow.payment_day) || 1
+        }
+        if (!pd) pd = 1
+        const dd2 = safeDue(parseInt(parts[0]), parseInt(parts[1]) - 1, pd)
         dd2.setHours(0, 0, 0, 0)
-        if (Math.floor((dd2 - today) / 86400000) <= 0) isUrgent = true
+        eDiff = Math.floor((dd2 - today) / 86400000)
       }
     }
 
-    if (isUrgent) {
-      pendingCount++
-      pendingTotal += unpaid
-      nowUrgentBills.push(b)
+    // 提醒天数：物业费优先自己的 remind_days，否则 globalRemindDays
+    let remind = globalRemindDays.value || 3
+    if (b.category === '物业费') {
+      const ps = psMap[String(b.room_no || b.roomNo || '')]
+      if (ps && ps.remind_days != null) remind = Number(ps.remind_days) || 3
+    }
+
+    if (eDiff === null || eDiff <= remind) {
+      pendingPayTotal += unpaid
     }
   }
 
+  // 到期租客
   let rentingCount = 0, expiringCount = 0
   const nowExpiring = []
   for (const t of tenants.value) {
@@ -78,33 +147,6 @@ export function calcStats() {
     }
   }
 
-  let pendingPayTotal = 0
-  for (const ow of owners.value) {
-    const dueDay = parseInt(ow.payment_day) || 1
-    const cycle = ow.rent_cycle || 'monthly'
-    const startMonth = parseInt(ow.start_month) || 1
-    let dueDate3 = new Date(today.getFullYear(), startMonth - 1, dueDay)
-    dueDate3.setHours(0, 0, 0, 0)
-    while (dueDate3.getTime() <= todayTs) {
-      if (cycle === 'quarterly') dueDate3.setMonth(dueDate3.getMonth() + 3)
-      else if (cycle === 'yearly') dueDate3.setFullYear(dueDate3.getFullYear() + 1)
-      else dueDate3.setMonth(dueDate3.getMonth() + 1)
-    }
-    if (Math.ceil((dueDate3.getTime() - todayTs) / 86400000) <= globalRemindDays.value) {
-      pendingPayTotal += ow.monthly_rent || 0
-    }
-  }
-
-  for (const ps of propertySettings.value) {
-    const nd = ps.next_pay_date ? new Date(ps.next_pay_date) : null
-    if (nd) {
-      nd.setHours(0, 0, 0, 0)
-      if (Math.ceil((nd.getTime() - todayTs) / 86400000) <= (ps.remind_days || 3)) {
-        pendingPayTotal += ps.amount || 0
-      }
-    }
-  }
-
   stats.houseCount = houses.value.length
   stats.roomCount = rooms.value.length
   stats.rentingCount = rentingCount
@@ -116,12 +158,15 @@ export function calcStats() {
   stats.expiringCount = expiringCount
   stats.vacantCount = rooms.value.filter(r => r.status === 'vacant').length
 
+  // 本月已收（收入）
   const cm = today.getMonth() + 1; const cy = today.getFullYear()
   let mi = 0
   for (const b of bills.value) {
-    if (b.direction === 'income' && b.status === 'paid' && b.bill_month) {
-      const [y, m] = b.bill_month.split('-').map(Number)
-      if (y === cy && m === cm) mi += b.paid_amount || 0
+    if (b.direction === 'income' && b.status === 'paid' && b.paid_time) {
+      const pt = String(b.paid_time)
+      const py = parseInt(pt.substring(0, 4)) || 0
+      const pm = parseInt(pt.substring(5, 7)) || 0
+      if (py === cy && pm === cm) mi += b.paid_amount || 0
     }
   }
   stats.monthIncome = mi.toFixed(2)
@@ -129,7 +174,7 @@ export function calcStats() {
   let td = 0
   for (const t of tenants.value) {
     if (t.status === 'renting' && t.end_date) {
-      const ed = new Date(t.end_date); ed.setHours(0,0,0,0)
+      const ed = new Date(t.end_date); ed.setHours(0, 0, 0, 0)
       if (ed.getTime() === today.getTime()) td++
     }
   }
@@ -175,7 +220,8 @@ export async function loadAll() {
   if (b.status === 'rejected') console.error('bills 查询失败:', b.reason)
   if (e.status === 'rejected') console.error('expends 查询失败:', e.reason)
 
-  const { data: allSettings } = await supabase.from('settings').select('*')
+  // ★ settings 按 user_id 过滤，避免串 NULL/别的用户
+  const { data: allSettings } = await supabase.from('settings').select('*').eq('user_id', userId)
   if (allSettings) {
     const apName = allSettings.find(s => s.key === 'apartmentName_' + userId || s.key === 'apartmentName')
     if (apName) localStorage.setItem('apartmentName_' + userId, apName.value)

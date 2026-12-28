@@ -147,15 +147,17 @@ function generateCode() {
 }
 
 onMounted(async () => {
-  const { data } = await supabase.from('settings').select('*')
+  const userId = localStorage.getItem('userId') || 'fm780913'
+  const { data } = await supabase.from('settings').select('*').eq('user_id', userId)
   if (data) { const m = {}; data.forEach(s => { m[s.key] = s.value }); if (m.apartmentName) apartmentName.value = m.apartmentName; if (m.payee) payee.value = m.payee; if (m.globalRemindDays) remindDays.value = parseInt(m.globalRemindDays) || 3; if (m.pricePropertyWater) pricePropertyWater.value = parseFloat(m.pricePropertyWater); if (m.pricePropertyElectric) pricePropertyElectric.value = parseFloat(m.pricePropertyElectric); if (m.priceMeterWater) priceMeterWater.value = parseFloat(m.priceMeterWater); if (m.priceMeterElectric) priceMeterElectric.value = parseFloat(m.priceMeterElectric); if (m.dingClientId) dingClientId.value = m.dingClientId; if (m.dingClientSecret) dingClientSecret.value = m.dingClientSecret; if (m.contractTitle) contractTitle.value = m.contractTitle; if (m.contractClauses) contractClauses.value = m.contractClauses }
   loadBackups(); loadCodeHistory()
 })
 
-async function saveSetting(key, value) { 
-  await supabase.from('settings').upsert({ key, value: String(value) }, { onConflict: 'key' })
+// ★ upsert 带 user_id，避免 NULL 串数据
+async function saveSetting(key, value) {
+  const userId = localStorage.getItem('userId') || 'fm780913'
+  await supabase.from('settings').upsert({ key, value: String(value), user_id: userId }, { onConflict: 'key' })
   if (key === 'apartmentName') {
-    const userId = localStorage.getItem('userId') || 'fm780913'
     localStorage.setItem('apartmentName_' + userId, value)
   }
 }
@@ -203,6 +205,7 @@ async function resetAll() {
     await supabase.from(table).delete().neq('id', '000')
   }
 
+  const userId = localStorage.getItem('userId') || 'fm780913'
   const defaults = [
     { key: 'apartmentName', value: '租务小帮手' },
     { key: 'globalRemindDays', value: '3' },
@@ -212,7 +215,7 @@ async function resetAll() {
     { key: 'priceMeterElectric', value: '1.5' },
   ]
   for (const d of defaults) {
-    await supabase.from('settings').upsert({ key: d.key, value: d.value }, { onConflict: 'key' })
+    await supabase.from('settings').upsert({ key: d.key, value: d.value, user_id: userId }, { onConflict: 'key' })
   }
 
   alert('已重置为默认，备份已保存到云端。\n如需恢复，请在数据管理中点"云端恢复"。')

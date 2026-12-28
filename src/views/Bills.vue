@@ -10,7 +10,6 @@
       </div>
     </div>
 
-    <!-- 月份与分类组合筛选面板 -->
     <div v-if="showExportPanel" class="card export-panel">
       <div class="panel-section">
         <div class="panel-head">
@@ -49,7 +48,7 @@
       <span :class="['tab-item', { active: tab === 'paid' }]" @click="tab = 'paid'">已收账单</span>
     </div>
 
-    <!-- ===================== 待收账单区 ===================== -->
+    <!-- 待收账单 -->
     <div v-if="tab === 'pending'">
       <div v-if="pendingBills.length === 0" class="empty">暂无待收账单</div>
 
@@ -83,7 +82,7 @@
       </div>
     </div>
 
-    <!-- ===================== 已收账单区 ===================== -->
+    <!-- 已收账单 -->
     <div v-if="tab === 'paid'">
       <div class="stat-grid" style="margin-bottom:16px;">
         <div class="stat-card"><div class="stat-num">¥{{ monthTotal }}</div><div class="stat-label">{{ activeCategory === '全部' ? '本月收入' : activeCategory + '收入' }}</div></div>
@@ -106,7 +105,6 @@
             <td>{{ b.houseAddress }} {{ b.roomNo }}</td>
             <td>{{ b.category }}</td>
             <td>¥{{ b.amount }}</td>
-            <!-- 【修复】：如果没时间就显示“未知时间”，绝不自动用当天日期冒充 -->
             <td>{{ b.paidTime ? formatTime(b.paidTime) : '未知时间' }}</td>
             <td>{{ b.billMonth }}</td>
             <td><button class="btn-sm danger" @click="delBill(b.id)">删</button></td>
@@ -125,7 +123,6 @@ import { supabase } from '../supabase.js'
 
 const tab = ref('pending')
 
-// ================= 导出筛选状态 =================
 const showExportPanel = ref(false)
 const selectedMonths = ref([])
 const selectedCategories = ref([])
@@ -162,18 +159,21 @@ const resetFilters = () => {
   selectedCategories.value = []
 }
 
-// ================= 待收账单 =================
+// ================= 待收账单（只 income）=================
 const pendingBills = computed(() => {
   const today = new Date(); today.setHours(0, 0, 0, 0)
   return bills.value
-    .filter(b => b.status === 'pending')
+    .filter(b => b.status === 'pending' && b.direction !== 'expense')
     .map(b => {
       const tenant = tenants.value.find(t => String(t.id) === String(b.tenant_id))
       const room = rooms.value.find(r => String(r.id) === String(b.room_id))
       const amount = (b.total_amount || 0) - (b.paid_amount || 0)
       const payDay = tenant?.payment_day || 1
       let diffDays = null
-      if (b.bill_month) {
+      if (b.due_date) {
+        const dd = new Date(b.due_date); dd.setHours(0, 0, 0, 0)
+        diffDays = Math.floor((dd - today) / 86400000)
+      } else if (b.bill_month) {
         const parts = b.bill_month.split('-')
         if (parts.length >= 2) {
           const dueDate = new Date(parseInt(parts[0]), parseInt(parts[1]) - 1, payDay)
@@ -222,7 +222,7 @@ function urgencyText(b) {
   return `${d}天后`
 }
 
-// ================= 已收账单 =================
+// ================= 已收账单（只 income）=================
 const activeCategory = ref('全部')
 const searchKeyword = ref('')
 const filteredPaid = ref([])
@@ -251,22 +251,19 @@ const paidBills = computed(() => {
   for (const b of bills.value) {
     const paidAmount = b.paid_amount || 0
     if (paidAmount === 0 || b.status !== 'paid') continue
+    if (b.direction === 'expense') continue
     const room = roomMap[String(b.room_id)]
     const house = room ? houseMap[String(room.house_id)] : null
     const tenant = tenantMap[String(b.tenant_id)]
-    
-    // 【核心修复】：去掉 new Date() 的兜底，如果没付款时间就是空
     const paidTimeStr = b.paid_time || b.paidTime || ''
-    
     list.push({
       id: b.id, billMonth: b.bill_month || '',
       houseAddress: house ? (house.address || '') : (b.house_address || ''),
       roomNo: room ? room.room_no : (b.room_no || ''),
       tenantName: tenant ? tenant.name : (b.tenant_name || ''),
       amount: paidAmount.toFixed(2),
-      paidTime: paidTimeStr, // 直接存字符串
+      paidTime: paidTimeStr,
       category: b.category || '其他',
-      // 这里为了算月份，如果没时间就按 0 算，不会影响本月汇总
       paidYear: paidTimeStr ? new Date(paidTimeStr).getFullYear() : 0,
       paidMonth: paidTimeStr ? new Date(paidTimeStr).getMonth() + 1 : 0
     })
@@ -288,7 +285,6 @@ const paidBills = computed(() => {
     }
   }
 
-  // 排序时，没有时间的排到最后
   list.sort((a, b) => {
     if (!a.paidTime) return 1;
     if (!b.paidTime) return -1;
@@ -298,11 +294,9 @@ const paidBills = computed(() => {
   let mTotal = 0, yTotal = 0
   list.forEach(b => {
     const amt = parseFloat(b.amount) || 0
-    
     if (activeCategory.value !== '全部' && b.category !== activeCategory.value) {
-      return; 
+      return;
     }
-
     if (b.paidYear === currentYear) {
       yTotal += amt
       if (b.paidMonth === currentMonth) mTotal += amt
@@ -336,7 +330,6 @@ watch(paidBills, () => filterPaid(), { immediate: true })
 async function generate() {
   const month = new Date().toISOString().slice(0, 7)
   const activeTenants = tenants.value.filter(t => t.status === 'renting')
-  
   if (!activeTenants.length) {
     return alert('没有在租租客，无法生成');
   }
@@ -355,11 +348,10 @@ async function generate() {
       const bM = b.bill_month || b.billMonth || '';
       return String(b.tenant_id || b.tenantId) === String(t.id) && b.category === '房租' && bM === month;
     });
-    if (hasBillThisMonth) continue; 
+    if (hasBillThisMonth) continue;
 
     let coveredByHistory = false;
     const thisMonthDate = new Date(today.getFullYear(), today.getMonth(), 1);
-    
     for (const b of bills.value) {
       if (String(b.tenant_id || b.tenantId) === String(t.id) && b.category === '房租') {
         const bM = b.bill_month || b.billMonth;
@@ -368,7 +360,6 @@ async function generate() {
           const bDate = new Date(parseInt(parts[0]), parseInt(parts[1]) - 1, 1);
           const endCoverDate = new Date(bDate);
           endCoverDate.setMonth(endCoverDate.getMonth() + intervalMonths - 1);
-          
           if (thisMonthDate >= bDate && thisMonthDate <= endCoverDate) {
             coveredByHistory = true;
             break;
@@ -381,24 +372,22 @@ async function generate() {
     const payDay = t.payment_day || t.paymentDay || 1;
     const startDateObj = new Date(today.getFullYear(), today.getMonth(), payDay);
     const endDateObj = new Date(today.getFullYear(), today.getMonth() + intervalMonths, payDay - 1);
-    
     const startStr = String(startDateObj.getMonth() + 1).padStart(2, '0') + '-' + String(startDateObj.getDate()).padStart(2, '0');
     const endStr = String(endDateObj.getMonth() + 1).padStart(2, '0') + '-' + String(endDateObj.getDate()).padStart(2, '0');
     const calculatedDateRange = startStr + ' 至 ' + endStr;
 
     const newId = 'bill_' + Date.now() + Math.floor(Math.random() * 100000) + '_' + t.id;
-    
     billsToInsert.push({
       id: newId,
-      tenant_id: String(t.id), 
-      room_id: String(t.room_id || t.roomId), 
+      tenant_id: String(t.id),
+      room_id: String(t.room_id || t.roomId),
       category: '房租',
-      total_amount: totalAmount, 
+      total_amount: totalAmount,
       paid_amount: 0,
-      status: 'pending', 
+      status: 'pending',
       bill_month: month,
       date_range: calculatedDateRange,
-      tenant_name: t.name, 
+      tenant_name: t.name,
       room_no: '',
       direction: 'income'
     });
@@ -434,7 +423,7 @@ async function delBill(id) {
   loadAll()
 }
 
-// ================= 核心导出逻辑 =================
+// ================= 导出 =================
 const exportWithFilters = () => {
   if (selectedMonths.value.length === 0) {
     return alert('请至少勾选一个月份！')
@@ -452,18 +441,14 @@ const exportWithFilters = () => {
     const category = b.category
     const monthMatch = selectedMonths.value.includes(month)
     const categoryMatch = selectedCategories.value.length === 0 || selectedCategories.value.includes(category)
-    
     if (!monthMatch || !categoryMatch) return false
-
     const tenant = tenantMap[String(b.tenant_id)]
     if (tenant && (tenant.status === 'moved' || tenant.status === 'checked_out')) {
       return false
     }
-
     if (b.category === '退租结算' || b.category === '押金抵扣-房租') {
        return false
     }
-
     return true
   })
 
@@ -475,14 +460,11 @@ const exportWithFilters = () => {
     const monthA = a.bill_month || a.billMonth || ''
     const monthB = b.bill_month || b.billMonth || ''
     if (monthA !== monthB) return monthA.localeCompare(monthB)
-
     const roomA = roomMap[String(a.room_id)]
     const roomB = roomMap[String(b.room_id)]
-    
     const houseA = roomA ? roomA.house_id : ''
     const houseB = roomB ? roomB.house_id : ''
     if (houseA !== houseB) return String(houseA).localeCompare(String(houseB))
-
     const noA = roomA ? roomA.room_no : ''
     const noB = roomB ? roomB.room_no : ''
     return (noA || '').localeCompare(noB || '')
@@ -497,7 +479,6 @@ const exportWithFilters = () => {
     const house = room ? houseMap[String(room.house_id)] : null
     const houseAddress = house ? (house.address || '') : ''
     const realRoomNo = room ? room.room_no : (b.room_no || '-')
-    
     const tenantName = b.tenant_name || b.tenantName || '-'
     const category = b.category || ''
     const total = b.total_amount || b.totalAmount || 0
@@ -505,12 +486,10 @@ const exportWithFilters = () => {
     const unpaid = (total - paid).toFixed(2)
     const status = b.status === 'paid' ? '已付清' : '待收'
     const dueDate = b.due_date || b.dueDate || ''
-
     const tenant = tenantMap[String(b.tenant_id)]
     let payDay = tenant?.payment_day || b.pay_day || b.payment_day || 1
 
     let finalRangeStr = b.date_range || b.dateRange || ''
-    
     if (!finalRangeStr && month) {
        const parts = month.split('-')
        if (parts.length >= 2) {
@@ -523,9 +502,7 @@ const exportWithFilters = () => {
           finalRangeStr = startStr + ' 至 ' + endStr
        }
     }
-    
     if (!finalRangeStr) finalRangeStr = '-'
-
     const payDayStr = (payDay && payDay !== '-') ? `${payDay}号` : '-'
 
     const row = `"\t${month}","${houseAddress}","${realRoomNo}","${tenantName}","${category}","${total}","${paid}","${unpaid}","${status}","${payDayStr}","${finalRangeStr}","${dueDate}"`
@@ -536,10 +513,8 @@ const exportWithFilters = () => {
   const url = URL.createObjectURL(blob)
   const link = document.createElement('a')
   link.href = url
-  
   const monthStr = selectedMonths.value.length > 2 ? `${selectedMonths.value.length}个月份` : selectedMonths.value.join('_')
   const catStr = selectedCategories.value.length === 0 ? '全分类' : (selectedCategories.value.length > 2 ? '多分类' : selectedCategories.value.join('_'))
-  
   link.setAttribute('download', `账单导出_${monthStr}_${catStr}.csv`)
   document.body.appendChild(link)
   link.click()
@@ -558,13 +533,11 @@ function formatTime(t) {
 <style scoped>
 .page-head { display: flex; justify-content: space-between; align-items: center; }
 .head-btns { display: flex; align-items: center; }
-
 .export-panel { margin-bottom: 16px; padding: 16px; }
 .panel-section { margin-bottom: 12px; }
 .panel-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
 .checkbox-group { display: flex; flex-wrap: wrap; gap: 12px; }
 .check-label { display: flex; align-items: center; gap: 4px; font-size: 14px; cursor: pointer; }
-
 .group-card { margin-bottom: 12px; }
 .group-head { display: flex; justify-content: space-between; align-items: center; padding: 14px; cursor: pointer; font-size: 14px; font-weight: 600; user-select: none; }
 .group-head:hover { background: var(--gray-50); }

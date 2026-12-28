@@ -58,7 +58,6 @@
         {{ saving ? '保存中...' : '保存抄表并生成账单' }}
       </button>
 
-      <!-- 抄表记录 -->
       <div class="card" v-if="records.length" style="margin-top:16px">
         <h3>抄表记录</h3>
         <table class="tbl">
@@ -86,18 +85,20 @@
         <div class="form-item"><label>金额</label><input v-model.number="propAmount" type="number" class="input" /></div>
         <div class="form-item"><label>周期</label><select v-model="propCycle" class="input"><option value="monthly">月付</option><option value="quarterly">季付</option><option value="yearly">年付</option></select></div>
         <div class="form-item"><label>交费日</label><input v-model.number="propDay" type="number" min="1" max="31" class="input" /></div>
+        <div class="form-item"><label>提醒天数</label><input v-model.number="propRemind" type="number" min="0" max="30" class="input" /></div>
         <button class="btn primary" style="width:100%" @click="saveProperty">保存设置</button>
       </div>
 
       <div class="card" v-if="propList.length" style="margin-top:16px">
         <h3>物业费列表</h3>
         <table class="tbl">
-          <thead><tr><th>对象</th><th>金额</th><th>周期</th><th>交费日</th><th>操作</th></tr></thead>
+          <thead><tr><th>对象</th><th>金额</th><th>周期</th><th>交费日</th><th>提醒</th><th>操作</th></tr></thead>
           <tbody>
             <tr v-for="p in propList" :key="p.id">
               <td>{{ p.target_name }}</td><td>¥{{ p.amount }}</td>
               <td>{{ p.cycle === 'monthly' ? '月付' : p.cycle === 'quarterly' ? '季付' : '年付' }}</td>
               <td>{{ p.pay_day }}号</td>
+              <td>提前{{ p.remind_days || 3 }}天</td>
               <td><button class="btn-sm danger" @click="delProperty(p.id)">删除</button></td>
             </tr>
           </tbody>
@@ -251,30 +252,84 @@ async function saveMeter() {
   alert('保存成功')
 }
 
+// ===== 物业费 =====
 const propTarget = ref('')
 const propAmount = ref(0)
 const propCycle = ref('monthly')
 const propDay = ref(1)
+const propRemind = ref(3)
 
 const propList = computed(() => propertySettings.value || [])
+
+function pad2(n) { return String(n).padStart(2, '0') }
 
 async function saveProperty() {
   if (!propAmount.value) return alert('请输入金额')
   if (!propTarget.value) return alert('请选择楼栋')
+  const userId = localStorage.getItem('userId') || 'fm780913'
   const house = houses.value.find(h => h.id == propTarget.value)
+  const targetName = (house?.address || '') + ' 整栋'
+  const amount = Number(propAmount.value)
+  const payDay = Number(propDay.value) || 1
+  const cycle = propCycle.value
+  const months = cycle === 'quarterly' ? 3 : (cycle === 'yearly' ? 12 : 1)
+
+  // 交租日 nextDate：本月 payDay，已过则按周期推
+  const today = new Date(); today.setHours(0, 0, 0, 0)
+  let nextDate = new Date(today.getFullYear(), today.getMonth(), payDay)
+  if (nextDate <= today) {
+    if (cycle === 'monthly') nextDate.setMonth(nextDate.getMonth() + 1)
+    else if (cycle === 'quarterly') nextDate.setMonth(nextDate.getMonth() + 3)
+    else nextDate.setFullYear(nextDate.getFullYear() + 1)
+  }
+  const nextPayStr = nextDate.getFullYear() + '-' + pad2(nextDate.getMonth() + 1) + '-' + pad2(nextDate.getDate())
+
+  // 账单归属 = 交租月 +1；dateRange = 归属月1日 ~ 月末/周期末
+  const billStart = new Date(nextDate.getFullYear(), nextDate.getMonth() + 1, 1)
+  const billMonth = billStart.getFullYear() + '-' + pad2(billStart.getMonth() + 1)
+  const rangeStart = new Date(billStart.getFullYear(), billStart.getMonth(), 1)
+  const rangeEnd = new Date(billStart.getFullYear(), billStart.getMonth() + months, 0)
+  const dateRange = pad2(rangeStart.getMonth() + 1) + '-' + pad2(rangeStart.getDate()) + ' 至 ' + pad2(rangeEnd.getMonth() + 1) + '-' + pad2(rangeEnd.getDate())
+
+  // 1. 存设置（带 user_id）
   await supabase.from('property_settings').insert({
     mode: 'building',
     room_id: propTarget.value,
-    target_name: (house?.address || '') + ' 整栋',
-    cycle: propCycle.value,
-    amount: propAmount.value,
-    pay_day: propDay.value,
-    remind_days: 3,
-    next_pay_date: new Date().toISOString().slice(0, 10)
+    target_name: targetName,
+    cycle: cycle,
+    amount: amount,
+    pay_day: payDay,
+    remind_days: Number(propRemind.value) || 3,
+    next_pay_date: nextPayStr,
+    user_id: userId
   })
+
+  // 2. 同步生成一笔 bills(expense, 物业费, 下月)（防重 roomNo+billMonth）
+  const exists = (propertySettings.value || []).some(() => false)
+  const billId = 'bill_prop_' + Date.now() + Math.floor(Math.random() * 1000)
+  await supabase.from('bills').insert({
+    id: billId,
+    category: '物业费',
+    direction: 'expense',
+    status: 'pending',
+    total_amount: amount,
+    paid_amount: 0,
+    bill_month: billMonth,
+    paid_time: null,
+    room_no: targetName,
+    tenant_name: targetName,
+    source_type: 'property',
+    payment_day: payDay,
+    due_date: nextPayStr,
+    date_range: dateRange,
+    user_id: userId
+  })
+
   propAmount.value = 0
   propTarget.value = ''
+  propRemind.value = 3
   loadAll()
+  alert('设置并生成物业费账单成功')
 }
 
 async function delProperty(id) {
